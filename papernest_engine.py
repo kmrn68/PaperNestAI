@@ -1,20 +1,32 @@
-"""PaperNest AI engine: local PDF indexing, semantic search and Ollama answers.
+"""PaperNest AI engine: local indexing, semantic search and evidence-grounded answers.
 
 Everything here runs on the user's computer. There is no GUI code in this
 module, and the heavy embedding library is imported only when the embedding
 model is first used.
+
+Answering works in four steps (see ``answer_question``):
+
+1. Retrieve the best chunks, add their neighbours, and cut the text into
+   numbered evidence units (sentences and list items).
+2. Ask the local model only to *select* the unit numbers that answer the
+   question (a tiny JSON reply) - it does not write prose at this stage.
+3. Complete any list the selection touched (all stages, not some), then build
+   the answer from the selected units exactly as written, with citations.
+4. Optionally (``mode="synthesize"``) let the model rephrase those units, and
+   accept the draft only if every check in ``papernest_grounding`` passes;
+   otherwise the verbatim answer from step 3 is returned.
 
 Typical use:
 
     embedder = SentenceEmbedder()                  # model loads on first use
     index = build_index(r"C:\\papers", embedder)   # extract, chunk, embed, cache
     answer = answer_question("What is the main goal?", index, embedder)
-    print(answer.text)
-    for result in answer.sources:
-        print(result.chunk.file, result.chunk.page)
+    print(answer.text)                             # cites [Source 1], [Source 2]...
+    for number, result in enumerate(answer.sources, start=1):
+        print(number, describe_source(result.chunk))
 
-Page numbers are the physical PDF page numbers (1 = first page), not the page
-labels printed on the page.
+``answer.sources[n - 1]`` is always the source that ``[Source n]`` refers to.
+PDF page numbers are physical page numbers (1 = first page), not printed labels.
 """
 
 from __future__ import annotations
@@ -24,18 +36,59 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 from urllib.parse import urlparse
 
 import numpy as np
 import requests
+from docx import Document as WordDocument
 
 try:  # Recent PyMuPDF releases expose the "pymupdf" name; older ones only "fitz".
     import pymupdf as fitz
 except ImportError:  # pragma: no cover - depends on the installed version
     import fitz
+
+import papernest_grounding as grounding_module
+from papernest_grounding import (
+    SELECTION_SCHEMA,
+    EvidenceUnit,
+    asks_for_detail,
+    asks_for_results,
+    reports_findings,
+    states_no_results,
+    asks_for_enumeration,
+    cited_numbers,
+    dedupe_units,
+    fit_budget,
+    essential_method_units,
+    main_study_method_units,
+    profile_unit,
+    repair_citations,
+    salvage_draft,
+    screen_for_question,
+    display_name,
+    plain_text,
+    renumber_citations,
+    build_units,
+    complete_selection,
+    contextual_attribution,
+    compose_essential_answer,
+    compose_extractive,
+    detect_language,
+    expected_item_count,
+    find_runs,
+    is_item_start,
+    merge_overlapping,
+    message,
+    normalize_structure,
+    parse_selection,
+    script_ratio,
+    source_lookup,
+    validate_answer,
+)
 
 
 # --------------------------------------------------------------------------
@@ -43,13 +96,24 @@ except ImportError:  # pragma: no cover - depends on the installed version
 # --------------------------------------------------------------------------
 
 EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+EMBEDDING_MAX_SEQ = 256   # tokens embedded per chunk (the model default is 128)
 OLLAMA_MODEL = "qwen2.5:3b"
 OLLAMA_URL = "http://localhost:11434/api/generate"
 
 CHUNK_SIZE = 700          # approximate characters per chunk
 CHUNK_OVERLAP = 100       # characters shared by neighbouring chunks
 MIN_PAGE_CHARS = 40       # pages with less text are treated as empty
-CACHE_FORMAT_VERSION = 1  # bump to invalidate every existing cache file
+CACHE_FORMAT_VERSION = 4  # 4: chunks keep list/paragraph line breaks
+
+DEFAULT_ANSWER_MODE = "synthesize"   # or "extractive"; see answer_question
+ENGINE_REVISION = "2026-10-22-grounded-11"   # shown in the debug trace so a stale copy is obvious
+SYNTHESIS_EVIDENCE_CHARS = 1800      # evidence the writer sees for a normal question
+DETAILED_EVIDENCE_CHARS = 3500       # ... when the user asks for detail (or mode="extractive")
+FALLBACK_EVIDENCE_CHARS = 1200       # the verbatim fallback is kept short
+SYNTHESIS_ATTEMPTS = 2               # one retry with the validator's complaints, then the safe fallback
+EVIDENCE_CHAR_BUDGET = 5000          # characters of context sent to the model
+MIN_RELEVANCE = 0.15                 # best chunk must score at least this
+OLLAMA_NUM_CTX = 6144
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _CONNECT_TIMEOUT = 5      # seconds to wait for Ollama to accept a connection
@@ -61,11 +125,11 @@ _CONNECT_TIMEOUT = 5      # seconds to wait for Ollama to accept a connection
 
 @dataclass(frozen=True)
 class Chunk:
-    """A piece of text linked to the PDF page it came from."""
+    """A piece of text linked to the PDF page (or Word document) it came from."""
 
     text: str
     file: str         # path relative to the indexed folder, with "/" separators
-    page: int         # 1-based PDF page number
+    page: int         # 1-based PDF page number; 0 for Word documents
     chunk_index: int  # position of this chunk within its page (0-based)
 
 
@@ -95,15 +159,86 @@ class Index:
 
 @dataclass(frozen=True)
 class Answer:
+    """What the GUI shows.
+
+    ``text`` cites ``[Source n]`` and ``sources[n - 1]`` is that source; only
+    sources the answer actually relies on are listed. ``plain_text`` is the
+    same answer without the markers, so showing or hiding citations is a
+    display choice that needs no new answer. The fields after ``sources`` are
+    optional extras with safe defaults.
+    """
+
     text: str
     sources: list[SearchResult]
+    mode: str = "extractive"            # "extractive" or "synthesized"
+    supported: bool = True              # False: the documents did not contain an answer
+    warnings: tuple[str, ...] = ()
+    evidence: tuple[EvidenceUnit, ...] = ()   # the exact sentences the answer is built from
+    trace: Optional[dict] = None        # how the answer was produced (see answer_question)
+
+    @property
+    def plain_text(self) -> str:
+        return plain_text(self.text)
 
 
 class OllamaError(RuntimeError):
     """Ollama could not be reached or did not return a usable answer."""
 
 
+class AnswerCancelled(Exception):
+    """The caller cancelled the question (for example the GUI's Stop button)."""
+
+
+class CancelToken:
+    """Thread-safe cancel flag. Cancelling also closes the active Ollama stream,
+    so a request that is still waiting for its first token stops immediately."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._response = None
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def raise_if_set(self) -> None:
+        if self._event.is_set():
+            raise AnswerCancelled()
+
+    def cancel(self) -> None:
+        self._event.set()
+        with self._lock:
+            response = self._response
+        self._close(response)
+
+    def _attach(self, response) -> None:
+        with self._lock:
+            self._response = response
+        if self._event.is_set():  # cancelled while the request was starting
+            self._close(response)
+
+    def _detach(self) -> None:
+        with self._lock:
+            self._response = None
+
+    @staticmethod
+    def _close(response) -> None:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+
 ProgressCallback = Callable[[int, int, str], None]
+
+
+def describe_source(chunk: Chunk) -> str:
+    """Human-readable location: file, PDF page and passage number."""
+    passage = chunk.chunk_index + 1
+    if chunk.file.lower().endswith(".pdf"):
+        return f"{chunk.file}, PDF page {chunk.page}, passage {passage}"
+    return f"{chunk.file}, Word passage {passage}; page number unavailable"
 
 
 # --------------------------------------------------------------------------
@@ -111,11 +246,17 @@ ProgressCallback = Callable[[int, int, str], None]
 # --------------------------------------------------------------------------
 
 def clean_text(text: str) -> str:
-    """Collapse all whitespace runs to single spaces.
-
-    Zero-width non-joiners (common in Persian) are not whitespace and are kept.
-    """
+    """Collapse all whitespace runs to single spaces (used for questions)."""
     return re.sub(r"\s+", " ", text.replace("\x00", " ")).strip()
+
+
+def _collapse_keep_lines(text: str) -> str:
+    """Collapse spaces but keep single line breaks (list items, paragraphs)."""
+    text = text.replace("\x00", " ")
+    text = re.sub(r"[^\S\n]+", " ", text)
+    text = re.sub(r" ?\n ?", "\n", text)
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text.strip()
 
 
 def split_text(
@@ -125,16 +266,17 @@ def split_text(
 ) -> list[str]:
     """Split text into chunks of at most ``max_chars`` characters.
 
-    Chunks end at a space when one is available in the second half of the
-    window, and each chunk starts about ``overlap`` characters before the end
-    of the previous one (moved forward to a word start).
+    Line breaks are kept, so list items stay on their own lines. A chunk ends
+    at a line break when one is available in the second half of the window,
+    otherwise at a space; each chunk starts about ``overlap`` characters before
+    the end of the previous one (moved forward to a word start).
     """
     if max_chars < 1:
         raise ValueError("max_chars must be at least 1")
     if overlap < 0 or overlap >= max_chars:
         raise ValueError("overlap must be >= 0 and smaller than max_chars")
 
-    text = clean_text(text)
+    text = _collapse_keep_lines(text)
     if not text:
         return []
 
@@ -146,7 +288,10 @@ def split_text(
         end = min(start + max_chars, length)
 
         if end < length:
-            cut = text.rfind(" ", start + max_chars // 2, end + 1)
+            low = start + max_chars // 2
+            cut = text.rfind("\n", low, end + 1)
+            if cut <= start:
+                cut = text.rfind(" ", low, end + 1)
             if cut > start:
                 end = cut
 
@@ -158,10 +303,13 @@ def split_text(
             break
 
         next_start = max(end - overlap, start + 1)  # always move forward
-        if text[next_start - 1] != " ":
-            space = text.find(" ", next_start, end)
-            if space != -1:
-                next_start = space + 1  # begin on a whole word
+        if text[next_start - 1] not in " \n":
+            boundaries = [
+                p for p in (text.find(" ", next_start, end), text.find("\n", next_start, end))
+                if p != -1
+            ]
+            if boundaries:
+                next_start = min(boundaries) + 1  # begin on a whole word
         start = next_start
 
     return chunks
@@ -179,7 +327,11 @@ def extract_pdf_pages(
             raise ValueError("PDF is password-protected")
 
         for page_number, page in enumerate(pdf, start=1):
-            text = clean_text(page.get_text("text"))
+            # Layout blocks keep paragraphs and lists apart; a plain text dump
+            # would let the sentence after a list run into its last item.
+            blocks = page.get_text("blocks", sort=True)
+            raw = "\n\n".join(b[4] for b in blocks if len(b) > 6 and b[6] == 0)
+            text = normalize_structure(raw)
             if len(text) >= min_chars:
                 pages.append((page_number, text))
 
@@ -203,18 +355,92 @@ def chunk_pdf(
     return chunks
 
 
-def find_pdfs(folder: Path | str) -> list[Path]:
-    """Find PDFs below ``folder``, skipping hidden folders such as .git or .venv."""
+def _docx_lines(document) -> list[str]:
+    """Paragraph lines; Word list paragraphs get a visible marker.
+
+    Word keeps list numbers outside the paragraph text, so without a marker a
+    list of stages would read like ordinary sentences.
+    """
+    lines: list[str] = []
+    counter = 0
+
+    for paragraph in document.paragraphs:
+        text = paragraph.text.strip()
+        if not text:
+            counter = 0
+            continue
+
+        try:
+            style = (paragraph.style.name or "").lower()
+        except Exception:
+            style = ""
+        try:
+            pr = paragraph._p.pPr
+            numbered = pr is not None and pr.numPr is not None
+        except AttributeError:
+            numbered = False
+
+        if (style.startswith("list") or numbered) and not is_item_start(text):
+            if "number" in style:
+                counter += 1
+                text = f"{counter}. {text}"
+            else:
+                counter = 0
+                text = f"• {text}"
+        else:
+            counter = 0
+        lines.append(text)
+
+    return lines
+
+
+def chunk_docx(
+    docx_path: Path | str,
+    display_name: Optional[str] = None,
+    chunk_size: int = CHUNK_SIZE,
+    overlap: int = CHUNK_OVERLAP,
+) -> list[Chunk]:
+    """Extract paragraphs and tables from a Word document into searchable chunks."""
+    path = Path(docx_path)
+    document = WordDocument(str(path))
+    parts = _docx_lines(document)
+    for table in document.tables:
+        for row in table.rows:
+            cells = [cell.text.strip() for cell in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    text = "\n".join(parts)
+    name = display_name or path.name
+    return [Chunk(piece, name, 0, i)
+            for i, piece in enumerate(split_text(text, chunk_size, overlap))]
+
+
+def find_documents(folder: Path | str) -> list[Path]:
+    """Find supported PDF and DOCX files recursively, skipping hidden folders."""
     folder = Path(folder)
     found: list[Path] = []
-
+    supported = {".pdf", ".docx"}
     for root, dirs, files in os.walk(folder):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
         for name in files:
-            if name.lower().endswith(".pdf") and not name.startswith("."):
+            if Path(name).suffix.lower() in supported and not name.startswith("~$") and not name.startswith("."):
                 found.append(Path(root) / name)
-
     return sorted(found, key=lambda p: p.relative_to(folder).as_posix().casefold())
+
+
+def find_pdfs(folder: Path | str) -> list[Path]:
+    """Backward-compatible PDF-only finder."""
+    return [p for p in find_documents(folder) if p.suffix.lower() == ".pdf"]
+
+
+def chunk_document(path: Path | str, display_name: Optional[str] = None,
+                   chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[Chunk]:
+    path = Path(path)
+    if path.suffix.lower() == ".pdf":
+        return chunk_pdf(path, display_name, chunk_size, overlap)
+    if path.suffix.lower() == ".docx":
+        return chunk_docx(path, display_name, chunk_size, overlap)
+    raise ValueError(f"Unsupported document type: {path.suffix}")
 
 
 # --------------------------------------------------------------------------
@@ -235,6 +461,8 @@ class SentenceEmbedder:
 
     Nothing is imported or downloaded until the first call. With
     ``offline=True`` the model must already be in the local cache.
+    ``name`` identifies model *and* sequence length, so changing either
+    invalidates cached embeddings.
     """
 
     def __init__(
@@ -243,8 +471,11 @@ class SentenceEmbedder:
         *,
         offline: bool = False,
         batch_size: int = 32,
+        max_seq_length: int = EMBEDDING_MAX_SEQ,
     ) -> None:
-        self.name = model_name
+        self.model_name = model_name
+        self.max_seq_length = max_seq_length
+        self.name = f"{model_name}|seq{max_seq_length}"
         self.batch_size = batch_size
         self._model = None
         if offline:
@@ -254,7 +485,12 @@ class SentenceEmbedder:
         if self._model is None:
             from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self.name, device="cpu")
+            model = SentenceTransformer(self.model_name, device="cpu")
+            try:
+                model.max_seq_length = self.max_seq_length
+            except Exception:  # pragma: no cover - depends on the model class
+                pass
+            self._model = model
         return self._model
 
     def __call__(self, texts: Sequence[str]) -> np.ndarray:
@@ -283,7 +519,7 @@ def _unit_rows(vectors) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------
-# Cache (one .npz file per PDF)
+# Cache (one .npz file per document)
 # --------------------------------------------------------------------------
 
 def default_cache_dir() -> Path:
@@ -373,13 +609,13 @@ def build_index(
     use_cache: bool = True,
     progress: Optional[ProgressCallback] = None,
 ) -> Index:
-    """Index every PDF below ``folder``.
+    """Index every supported PDF and DOCX document below ``folder``.
 
     ``embedder`` is a callable taking a list of texts and returning a 2-D array
     of vectors; it may also have a ``name`` attribute that identifies the model
     (used to invalidate the cache when the model changes).
 
-    A PDF that cannot be read is recorded in ``Index.errors`` and skipped.
+    A document that cannot be read is recorded in ``Index.errors`` and skipped.
     ``progress(done, total, current_file)`` is called before each file and once
     more at the end with ``done == total`` and an empty file name.
     """
@@ -396,18 +632,18 @@ def build_index(
     else:
         cache_root = default_cache_dir()
 
-    pdfs = find_pdfs(folder)
+    documents = find_documents(folder)
     index = Index(model_name=model_name)
     blocks: list[np.ndarray] = []
 
-    for number, pdf_path in enumerate(pdfs):
-        display = pdf_path.relative_to(folder).as_posix()
+    for number, document_path in enumerate(documents):
+        display = document_path.relative_to(folder).as_posix()
         if progress:
-            progress(number, len(pdfs), display)
+            progress(number, len(documents), display)
 
         try:
-            chunks, vectors, from_cache = _index_one_pdf(
-                pdf_path, display, embedder, model_name,
+            chunks, vectors, from_cache = _index_one_document(
+                document_path, display, embedder, model_name,
                 chunk_size, overlap, cache_root,
             )
         except Exception as exc:
@@ -429,12 +665,12 @@ def build_index(
     if blocks:
         index.embeddings = np.vstack(blocks).astype(np.float32, copy=False)
     if progress:
-        progress(len(pdfs), len(pdfs), "")
+        progress(len(documents), len(documents), "")
 
     return index
 
 
-def _index_one_pdf(
+def _index_one_document(
     pdf_path: Path,
     display: str,
     embedder,
@@ -443,7 +679,7 @@ def _index_one_pdf(
     overlap: int,
     cache_root: Optional[Path],
 ) -> tuple[list[Chunk], np.ndarray, bool]:
-    """Return ``(chunks, unit_vectors, loaded_from_cache)`` for one PDF."""
+    """Return chunks and embeddings for one PDF or Word document."""
     cache_file = None
     signature = None
 
@@ -457,7 +693,7 @@ def _index_one_pdf(
                       for text, page, position in records]
             return chunks, vectors, True
 
-    chunks = chunk_pdf(pdf_path, display, chunk_size, overlap)
+    chunks = chunk_document(pdf_path, display, chunk_size, overlap)
 
     if chunks:
         vectors = _unit_rows(embedder([c.text for c in chunks]))
@@ -472,6 +708,15 @@ def _index_one_pdf(
     return chunks, vectors, False
 
 
+def _score_chunks(index: Index, question: str, embedder) -> Optional[np.ndarray]:
+    """Cosine similarity of every chunk to the question, or None if nothing to search."""
+    question = clean_text(question)
+    if not question or len(index.chunks) == 0:
+        return None
+    query = _unit_rows(embedder([question]))[0]
+    return index.embeddings @ query
+
+
 def search(
     index: Index,
     question: str,
@@ -480,14 +725,13 @@ def search(
     min_score: Optional[float] = None,
 ) -> list[SearchResult]:
     """Return the ``top_k`` chunks most similar to ``question``, best first."""
-    question = clean_text(question)
-    if not question or top_k < 1 or len(index.chunks) == 0:
+    if top_k < 1:
+        return []
+    scores = _score_chunks(index, question, embedder)
+    if scores is None:
         return []
 
-    query = _unit_rows(embedder([question]))[0]
-    scores = index.embeddings @ query
     order = np.argsort(-scores, kind="stable")[:top_k]
-
     results = [SearchResult(index.chunks[i], float(scores[i])) for i in order]
     if min_score is not None:
         results = [r for r in results if r.score >= min_score]
@@ -495,49 +739,34 @@ def search(
 
 
 # --------------------------------------------------------------------------
-# Prompt and Ollama
+# Ollama
 # --------------------------------------------------------------------------
 
-def build_prompt(question: str, results: Sequence[SearchResult]) -> str:
-    """Build the grounded-answer prompt. Sources are numbered from 1."""
-    if not results:
-        raise ValueError("Cannot build a prompt without any source passages")
+def _http_stream(url: str, payload: dict, timeout):
+    """POST JSON and return the open, streaming response.
 
-    excerpts = []
-    for number, result in enumerate(results, start=1):
-        chunk = result.chunk
-        excerpts.append(
-            f"[Source {number}: {chunk.file}, page {chunk.page}]\n{chunk.text}"
-        )
-
-    context = "\n\n".join(excerpts)
-
-    return f"""You are PaperNest AI, a careful research assistant.
-
-Answer in the same language as the user's question, even if the excerpts are in another language.
-Use only the supplied document excerpts.
-If the excerpts do not contain enough evidence, say so clearly.
-Cite supporting claims using the exact source labels, for example [Source 1].
-Never invent citations or page numbers.
-
-DOCUMENT EXCERPTS:
-{context}
-
-USER QUESTION:
-{question.strip()}
-
-ANSWER:"""
-
-
-def _http_post(url: str, payload: dict, timeout):
-    """POST JSON without reading proxy settings from the environment.
-
-    Ollama runs on this computer, so the request must never go through a
-    corporate or system proxy.
+    Proxy settings are ignored: Ollama runs on this computer, so the request
+    must never go through a corporate or system proxy. Closing the response
+    also closes its session.
     """
-    with requests.Session() as session:
-        session.trust_env = False
-        return session.post(url, json=payload, timeout=timeout)
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        response = session.post(url, json=payload, stream=True, timeout=timeout)
+    except Exception:
+        session.close()
+        raise
+
+    original_close = response.close
+
+    def close() -> None:
+        try:
+            original_close()
+        finally:
+            session.close()
+
+    response.close = close
+    return response
 
 
 def _error_detail(response) -> str:
@@ -556,47 +785,403 @@ def call_ollama(
     model: str = OLLAMA_MODEL,
     url: str = OLLAMA_URL,
     timeout: float = 300,
-    temperature: float = 0.1,
-    num_ctx: int = 4096,
+    temperature: float = 0.0,
+    num_ctx: int = OLLAMA_NUM_CTX,
+    num_predict: Optional[int] = None,
+    response_format=None,
+    repeat_penalty: float = 1.0,
+    cancel: Optional[CancelToken] = None,
 ) -> str:
-    """Send ``prompt`` to a local Ollama server and return its answer text.
+    """Send ``prompt`` to a local Ollama server and return its reply text.
 
-    Only local addresses are accepted, so document text cannot be sent to a
-    remote server by mistake.
+    The reply is streamed so that ``cancel`` can stop it at any moment
+    (``AnswerCancelled`` is raised). Only local addresses are accepted, so
+    document text cannot be sent to a remote server by mistake.
+    ``response_format`` is a JSON schema (or "json") that makes Ollama
+    constrain the reply. ``repeat_penalty`` stays at 1.0 because a penalty
+    discourages the model from reusing the source's own words, which pushes it
+    toward paraphrase and invention.
     """
     host = urlparse(url).hostname
     if host not in _LOCAL_HOSTS:
         raise ValueError(f"Refusing to send documents to a non-local address: {url}")
+    if cancel:
+        cancel.raise_if_set()
 
-    payload = {
-        "model": model,
-        "prompt": prompt,
-        "stream": False,
-        "options": {"temperature": temperature, "num_ctx": num_ctx},
+    options = {
+        "temperature": temperature,
+        "num_ctx": num_ctx,
+        "repeat_penalty": repeat_penalty,
+        "seed": 0,
     }
+    if num_predict is not None:
+        options["num_predict"] = num_predict
+
+    payload = {"model": model, "prompt": prompt, "stream": True, "options": options}
+    if response_format is not None:
+        payload["format"] = response_format
 
     try:
-        response = _http_post(url, payload, (_CONNECT_TIMEOUT, timeout))
+        response = _http_stream(url, payload, (_CONNECT_TIMEOUT, timeout))
     except requests.RequestException as exc:
         raise OllamaError(
             f"Could not contact Ollama at {url}: {exc}. "
             "Make sure Ollama is installed and running."
         ) from exc
 
-    if response.status_code != 200:
-        raise OllamaError(
-            f"Ollama returned HTTP {response.status_code}: {_error_detail(response)}"
-        )
-
+    if cancel:
+        cancel._attach(response)
+    pieces: list[str] = []
     try:
-        data = response.json()
-    except ValueError as exc:
-        raise OllamaError("Ollama returned an unreadable response.") from exc
+        if response.status_code != 200:
+            raise OllamaError(
+                f"Ollama returned HTTP {response.status_code}: {_error_detail(response)}"
+            )
 
-    text = str(data.get("response", "")).strip() if isinstance(data, dict) else ""
+        for line in response.iter_lines(decode_unicode=True):
+            if cancel:
+                cancel.raise_if_set()
+            if not line:
+                continue
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", errors="replace")
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if data.get("error"):
+                raise OllamaError(str(data["error"]))
+            fragment = data.get("response", "")
+            if fragment:
+                pieces.append(str(fragment))
+            if data.get("done"):
+                break
+    except (OllamaError, AnswerCancelled):
+        raise
+    except Exception as exc:
+        if cancel and cancel.is_set():  # closing the stream from another thread raises here
+            raise AnswerCancelled() from exc
+        if isinstance(exc, requests.RequestException):
+            raise OllamaError(f"The connection to Ollama failed: {exc}") from exc
+        raise
+    finally:
+        if cancel:
+            cancel._detach()
+        response.close()
+
+    if cancel:
+        cancel.raise_if_set()
+    text = "".join(pieces).strip()
     if not text:
         raise OllamaError("Ollama returned an empty answer.")
     return text
+
+
+# --------------------------------------------------------------------------
+# Evidence gathering
+# --------------------------------------------------------------------------
+
+def _gather_context(index: Index, hits: Sequence[int], budget: int) -> list[int]:
+    """Chunk positions to show the model: the hits, then their neighbours, within a budget.
+
+    Lists and sentences often continue into the next chunk, so the chunk
+    before and after each hit (same file) is added while the budget allows.
+    """
+    chosen: list[int] = []
+    used = 0
+
+    def add(ordinal: int) -> None:
+        nonlocal used
+        if ordinal in chosen:
+            return
+        size = len(index.chunks[ordinal].text)
+        if chosen and used + size > budget:
+            return
+        chosen.append(ordinal)
+        used += size
+
+    for ordinal in hits:
+        add(ordinal)
+    for ordinal in hits:
+        for neighbour in (ordinal - 1, ordinal + 1):
+            if 0 <= neighbour < len(index.chunks) and \
+                    index.chunks[neighbour].file == index.chunks[ordinal].file:
+                add(neighbour)
+
+    return sorted(chosen)
+
+
+def _build_evidence(
+    index: Index, ordinals: Sequence[int], scores: np.ndarray
+) -> tuple[list[SearchResult], list[EvidenceUnit]]:
+    """Return numbered sources (document order) and the evidence units cut from them.
+
+    Consecutive chunks of one file are merged first (their overlap removed), so
+    a sentence or list that crosses a chunk boundary stays whole.
+    """
+    sources = [SearchResult(index.chunks[o], float(scores[o])) for o in ordinals]
+    units: list[EvidenceUnit] = []
+
+    windows: list[list[int]] = []
+    for position, ordinal in enumerate(ordinals):
+        if windows and ordinal == ordinals[position - 1] + 1 and \
+                index.chunks[ordinal].file == index.chunks[ordinal - 1].file:
+            windows[-1].append(position)
+        else:
+            windows.append([position])
+
+    for window_number, positions in enumerate(windows):
+        texts = [index.chunks[ordinals[p]].text for p in positions]
+        merged, offsets = merge_overlapping(texts)
+        lookup = source_lookup(offsets, first_source=positions[0] + 1)
+        units.extend(build_units(merged, window_number, lookup, first_id=len(units) + 1))
+
+    return sources, units
+
+
+# --------------------------------------------------------------------------
+# Prompts
+# --------------------------------------------------------------------------
+
+def build_selection_prompt(
+    question: str,
+    units: Sequence[EvidenceUnit],
+    sources: Sequence[SearchResult],
+) -> str:
+    """Ask the model to pick evidence lines. It must not answer the question."""
+    blocks: list[str] = []
+    current = None
+    for unit in units:
+        if unit.source != current:
+            current = unit.source
+            blocks.append(f"[Source {current}: {describe_source(sources[current - 1].chunk)}]")
+        blocks.append(f"[E{unit.id}] {unit.text}")
+
+    return f"""You select evidence. Do not answer the question.
+
+From the numbered evidence lines below, choose every line needed to answer the QUESTION.
+- Reply with JSON only, like {{"ids": [3, 4, 5]}}.
+- Choose the smallest set of lines that fully answers the question: definitions, conditions, numbers and every step the answer needs.
+- Choose a line only if it directly helps answer the question. Do not choose lines that are merely about a related topic, and skip headings, tables and statistics the question does not ask about.
+- Prefer lines that describe this study itself (its own design, sample, instruments, stages). Skip lines that describe other researchers' studies (they cite an author and a year) and general discussion, unless the question asks about them.
+- Skip unfinished fragments of a sentence.
+- If the question asks for stages, steps, phases or any list, choose the sentence that introduces the list and every item of it.
+- If no line answers the question, reply {{"ids": []}}.
+
+EVIDENCE:
+{chr(10).join(blocks)}
+
+QUESTION:
+{question.strip()}
+
+JSON:"""
+
+
+def build_synthesis_prompt(
+    question: str,
+    units: Sequence[EvidenceUnit],
+    sources: Sequence[SearchResult],
+    *,
+    detailed: bool = False,
+    rejected: Sequence[str] = (),
+) -> str:
+    """Ask the model to answer from the selected facts. Sources are numbered from 1.
+
+    ``rejected`` lists the validator's complaints about an earlier draft.
+    """
+    blocks: list[str] = []
+    current = None
+    for unit in units:
+        if unit.source != current:
+            current = unit.source
+            blocks.append(f"[Source {current}: {describe_source(sources[current - 1].chunk)}]")
+        blocks.append(unit.text)
+    labels = ", ".join(f"[Source {n}]" for n in range(1, len(sources) + 1))
+    length = (
+        "give a thorough answer that covers every relevant fact"
+        if detailed else
+        "be concise: a short paragraph that keeps everything needed to answer correctly and nothing else"
+    )
+    retry = ""
+    if rejected:
+        retry = (
+            "\nYour previous draft was rejected for these reasons; do not repeat them:\n"
+            + "\n".join(f"- {reason}" for reason in rejected) + "\n"
+        )
+
+    return f"""Answer the QUESTION using ONLY the facts below.
+- Answer the question directly in the first sentence, then write fluent, natural prose in the language of the question. Do not just copy the facts one after another.
+- Use only the facts that help answer the question and leave the others out. Keep each technical term, name and number exactly as written.
+- If the facts describe stages, steps or phases, mention all of them, in the same order. Say how many there are ONLY if a fact states that number; several stages are not a reason to count them (do not write "three stages" or "four steps" on your own).
+- Do not add explanations, causes, comparisons, examples or any information that is not in the facts. Do not repeat anything.
+- Length: {length}.
+- Every sentence MUST end with a citation in square brackets, exactly like this: [Source 1]. Use only: {labels}.
+  Put each source in its own brackets, like [Source 1][Source 2]. Never combine them as [Source 1, Source 2].
+  Example of the format: The sample consisted of 120 students. [Source 1]
+- Output only the answer.
+{retry}
+FACTS:
+{chr(10).join(blocks)}
+
+QUESTION:
+{question.strip()}
+
+Reminder: end every sentence with {labels.split(", ")[0]}-style citations, for example [Source 1].
+ANSWER:"""
+
+
+# --------------------------------------------------------------------------
+# Answering
+# --------------------------------------------------------------------------
+
+def _select_ids(question, units, sources, *, model, url, cancel=None, trace=None) -> Optional[list[int]]:
+    """Ask the model which evidence units answer the question.
+
+    Returns the chosen unit ids, ``[]`` if the model says nothing answers it,
+    or None if its reply could not be read.
+    """
+    prompt = build_selection_prompt(question, units, sources)
+    valid = {u.id for u in units}
+    record = trace if trace is not None else {}
+    record["prompt"] = prompt
+    try:
+        reply = call_ollama(
+            prompt, model=model, url=url, num_predict=200,
+            response_format=SELECTION_SCHEMA, cancel=cancel,
+        )
+    except OllamaError as exc:
+        if "HTTP 400" not in str(exc):
+            raise
+        # Older Ollama versions only understand format="json".
+        reply = call_ollama(prompt, model=model, url=url, num_predict=200,
+                            response_format="json", cancel=cancel)
+    record["raw_reply"] = reply
+    chosen = parse_selection(reply, valid)
+    record["ids"] = chosen
+    return chosen
+
+
+def _rank_units_by_similarity(
+    question: str, units: Sequence[EvidenceUnit], embedder, limit: int = 4, floor: float = 0.25,
+) -> list[int]:
+    """Fallback when the model's selection is unreadable: closest sentences, no LLM."""
+    if not units:
+        return []
+    vectors = _unit_rows(embedder([u.text for u in units]))
+    query = _unit_rows(embedder([clean_text(question)]))[0]
+    scores = vectors @ query
+    order = np.argsort(-scores, kind="stable")[:limit]
+    best = float(scores[order[0]])
+    return [units[i].id for i in order if scores[i] >= floor and scores[i] >= 0.6 * best]
+
+
+def _insufficient(language: str, *warnings: str, trace: Optional[dict] = None) -> Answer:
+    if trace is not None:
+        trace["final"] = {"path": "insufficient", "reason": "; ".join(warnings) or "no relevant evidence"}
+    return Answer(message("insufficient", language), [], supported=False,
+                  warnings=tuple(warnings), trace=trace)
+
+
+def _can_synthesize(question: str, units: Sequence[EvidenceUnit]) -> bool:
+    """Lexical validation only works when answer and evidence share a script."""
+    evidence = " ".join(u.text for u in units)
+    return abs(script_ratio(question) - script_ratio(evidence)) < 0.5
+
+
+def _unit_scores(question: str, units: Sequence[EvidenceUnit], embedder) -> dict[int, float]:
+    """Similarity of each evidence unit to the question (used to rank, never to filter)."""
+    vectors = _unit_rows(embedder([u.text for u in units]))
+    query = _unit_rows(embedder([clean_text(question)]))[0]
+    return {u.id: float(score) for u, score in zip(units, vectors @ query)}
+
+
+def _rebuild(units: Sequence[EvidenceUnit], sources: Sequence[SearchResult]):
+    """Renumber so that [Source n] is ``sources[n - 1]``; only sources still used are kept."""
+    used = sorted({u.source for u in units})
+    renumber = {old: new for new, old in enumerate(used, start=1)}
+    return (
+        [replace(u, source=renumber[u.source]) for u in units],
+        [sources[old - 1] for old in used],
+    )
+
+
+def _no_results_answer(language, units, sources, warnings, trace, *, reason) -> Answer:
+    """The documents report no finding for a question about the research result.
+
+    Nothing is written by the model. If the document itself says that no result is
+    reported, that sentence is quoted with its source as the proof; otherwise only
+    the short message is shown."""
+    quote = next((u for u in units if u.complete and not u.is_item and states_no_results(u.text)), None)
+    trace["final"] = {"path": "no results reported", "reason": reason, "mode": "extractive"}
+    if quote is None:
+        return Answer(message("no_results", language), [], supported=False, warnings=tuple(warnings), trace=trace)
+    kept_units, kept_sources = _rebuild([quote], sources)
+    where = "; ".join(f"[Source {n}] {display_name(describe_source(r.chunk))}" for n, r in enumerate(kept_sources, start=1))
+    text = (f"{message('no_results', language)}\n\n{message('no_results_quote', language)}\n"
+            f"{kept_units[0].text} [Source 1]\n\n{message('source_label', language)}: {where}")
+    return Answer(text=text, sources=kept_sources, mode="extractive", supported=False,
+                  warnings=tuple(warnings), evidence=tuple(kept_units), trace=trace)
+
+
+def _rejection_note(problem) -> str:
+    note = f"{problem.code}: {problem.detail}"
+    if "number(s) not in the evidence" in problem.detail:
+        note += " (do not state a number or a count unless a fact gives it)"
+    elif problem.code in ("malformed_citation", "uncited"):
+        note += " (cite like [Source 1][Source 2], one source per bracket)"
+    return note
+
+
+def _excerpt_answer(language, units, sources, scores, force_lists, warnings, trace, required=(), *, path, reason,
+                    question="") -> Answer:
+    """No checked summary could be written: say so and quote a small relevant excerpt.
+
+    Only complete sentences that survived screening are considered, the excerpt is
+    short, and the answer is marked ``supported=False`` so it is never shown as if
+    it were a successful synthesis. The source is named in the text itself.
+    """
+    candidates = [u for u in units if u.complete]
+    if question and asks_for_results(question):
+        # A question about the research result: quote only sentences that state a finding.
+        # Method, plan and example sentences are not a result, whatever words they share.
+        candidates = [u for u in candidates if reports_findings(u.text)]
+        if not candidates:
+            trace["final"] = {"path": "no results reported", "reason": reason, "mode": "extractive"}
+            return Answer(message("no_results", language), [], supported=False,
+                          warnings=tuple(warnings), trace=trace)
+    if any(u.id in set(required) for u in candidates):
+        # Quote what the question needs, not every neighbouring section; a list whose
+        # introduction is essential comes with its items.
+        wanted = set(complete_selection([u.id for u in candidates if u.id in set(required)], units,
+                                        force_lists=force_lists))
+        candidates = [u for u in candidates if u.id in wanted]
+    if not candidates:
+        return _insufficient(language, *warnings, trace=trace)
+    short = fit_budget(candidates, [u.id for u in candidates],
+                       {u.id: scores.get(u.id, 0.0) for u in candidates},
+                       FALLBACK_EVIDENCE_CHARS, force_lists=force_lists, protect=required)
+    trace["fallback_kept_ids"] = short
+    excerpt = [u for u in candidates if u.id in set(short)]
+    excerpt_units, excerpt_sources = _rebuild(excerpt, sources)
+    label = message("source_label", language)
+    where = "; ".join(
+        f"[Source {n}] {display_name(describe_source(r.chunk))}" for n, r in enumerate(excerpt_sources, start=1)
+    )
+    text = (
+        f"{message('insufficient', language)}\n\n{message('fallback_notice', language)}\n\n"
+        f"{compose_extractive(excerpt_units)}\n\n{label}: {where}"
+    )
+    trace["final"] = {"path": path or "verbatim fallback", "reason": reason, "mode": "extractive"}
+    return Answer(
+        text=text, sources=excerpt_sources, mode="extractive", supported=False,
+        warnings=tuple(warnings), evidence=tuple(excerpt_units), trace=trace,
+    )
+
+
+def _brief(unit: EvidenceUnit) -> dict:
+    return {"id": unit.id, "source": unit.source, "item": unit.is_item, "text": unit.text}
 
 
 def answer_question(
@@ -608,17 +1193,256 @@ def answer_question(
     min_score: Optional[float] = None,
     model: str = OLLAMA_MODEL,
     url: str = OLLAMA_URL,
+    mode: str = DEFAULT_ANSWER_MODE,
+    evidence_budget: int = EVIDENCE_CHAR_BUDGET,
+    min_relevance: float = MIN_RELEVANCE,
+    cancel: Optional[CancelToken] = None,
+    status: Optional[Callable[[str], None]] = None,
 ) -> Answer:
-    """Retrieve passages, ask the local model, and return text plus sources."""
-    results = search(index, question, embedder, top_k=top_k, min_score=min_score)
+    """Retrieve passages, select evidence with the local model, and answer from it.
 
-    if not results:
-        return Answer(
-            "No relevant passages were found in the indexed documents.", []
+    ``mode="synthesize"`` (default): the model writes a short answer from the
+    selected sentences; the draft is validated (one retry with the reasons), and
+    if it still fails, sentences that are individually supported are kept, and
+    only then a short verbatim excerpt with a visible notice.
+    ``mode="extractive"`` returns the selected sentences as written.
+    If the documents do not contain an answer, ``Answer.supported`` is False.
+    ``Answer.trace`` records every step (question, evidence, prompts, raw model
+    replies, validation results and the path taken) for debugging.
+    """
+    if mode not in ("extractive", "synthesize"):
+        raise ValueError("mode must be 'extractive' or 'synthesize'")
+
+    def stage(text: str) -> None:
+        if cancel:
+            cancel.raise_if_set()
+        if status:
+            status(text)
+
+    language = detect_language(question)
+    trace: dict = {"revision": ENGINE_REVISION, "loaded_from": {"engine": os.path.abspath(__file__), "grounding": os.path.abspath(grounding_module.__file__)}, "question": question, "requested_mode": mode,
+                   "model": model, "language": language}
+    stage("Searching your documents…")
+    scores = _score_chunks(index, question, embedder)
+    if scores is None or top_k < 1:
+        return _insufficient(language, trace=trace)
+
+    order = np.argsort(-scores, kind="stable")[:top_k]
+    hits = [int(i) for i in order if min_score is None or scores[i] >= min_score]
+    trace["retrieved"] = [{"file": index.chunks[i].file, "page": index.chunks[i].page,
+                           "score": round(float(scores[i]), 3)} for i in hits]
+    if not hits or scores[hits[0]] < min_relevance:
+        return _insufficient(language, trace=trace)
+
+    ordinals = _gather_context(index, hits, evidence_budget)
+    candidate_sources, units = _build_evidence(index, ordinals, scores)
+    trace["units"] = [_brief(u) for u in units]
+    if not units:
+        return _insufficient(language, trace=trace)
+
+    warnings: list[str] = []
+    stage("Selecting evidence…")
+    trace["selection"] = {}
+    chosen = _select_ids(question, units, candidate_sources, model=model, url=url,
+                         cancel=cancel, trace=trace["selection"])
+    if chosen is None:
+        warnings.append("The model's evidence selection was unreadable; the closest sentences were used.")
+        chosen = _rank_units_by_similarity(question, units, embedder)
+        trace["selection"]["ids"] = chosen
+        trace["selection"]["fallback"] = "closest sentences"
+    if not chosen:
+        return _insufficient(language, *warnings, trace=trace)
+
+    detailed = asks_for_detail(question)
+    force_lists = asks_for_enumeration(question)
+
+    screened, removed = screen_for_question(units, chosen, question)
+    context = contextual_attribution(units)
+    trace["screening"] = {
+        "profiles": {str(u.id): profile_unit(u, context.get(u.id)) for u in units},
+        "model_chose": list(chosen),
+        "removed": {str(i): why for i, why in removed.items()},
+        "kept": screened,
+    }
+    if not screened:
+        return _insufficient(language, *warnings, trace=trace)
+    trace["screening"]["main_study_units"] = main_study_method_units(units, question)
+    completed = complete_selection(screened, units, force_lists=force_lists)
+    deduped = dedupe_units([u for u in units if u.id in set(completed)])
+    in_play = {u.id for u in deduped}
+    required = [i for i in essential_method_units(units, screened, question) if i in in_play]
+    trace["screening"]["essential_units"] = required
+    budget = DETAILED_EVIDENCE_CHARS if (detailed or mode == "extractive") else SYNTHESIS_EVIDENCE_CHARS
+    unit_scores = _unit_scores(question, units, embedder)
+    kept_ids = set(fit_budget(units, [u.id for u in deduped], unit_scores, budget,
+                              force_lists=force_lists, protect=required))
+    selected = [u for u in deduped if u.id in kept_ids]
+    trace["evidence"] = {
+        "completed_ids": completed,
+        "dropped_as_duplicates": sorted({u.id for u in units if u.id in set(completed)} - {u.id for u in deduped}),
+        "dropped_by_budget": sorted({u.id for u in deduped} - kept_ids),
+        "budget_chars": budget,
+        "kept": [_brief(u) for u in selected],
+        "unit_scores": {str(i): round(v, 3) for i, v in unit_scores.items()},
+    }
+
+    final_units, final_sources = _rebuild(selected, candidate_sources)
+    checked_units = final_units          # everything the model was allowed to use
+    embed = lambda texts: _unit_rows(embedder(list(texts))).tolist()
+
+    text = compose_extractive(final_units)
+    answer_mode = "extractive"
+    path, reason = ("extractive", "extractive mode was requested") if mode == "extractive" else ("", "")
+
+    if mode == "synthesize" and asks_for_results(question):
+        # Words like "findings", "criteria" or "performance" are not a finding. Without a sentence
+        # that reports one, the model is not asked: it could only paraphrase plans into a result.
+        findings = [u.id for u in final_units if u.complete and not u.is_item and reports_findings(u.text)]
+        trace["results"] = {"finding_units": findings}
+        if not findings:
+            return _no_results_answer(language, final_units, final_sources, warnings, trace,
+                                      reason="no selected sentence reports a finding")
+        required = sorted(set(required) | set(findings))     # the answer must rest on them
+
+    if mode == "synthesize":
+        if not _can_synthesize(question, final_units):
+            reason = "the question and the documents use different scripts, so the writer's draft cannot be checked"
+            warnings.append("Rephrasing was skipped because the question and the documents use different scripts.")
+            path = "verbatim fallback"
+        else:
+            rejected: list[str] = []
+            drafts: list[str] = []
+            trace["attempts"] = []
+            for attempt in range(SYNTHESIS_ATTEMPTS):
+                stage("Writing answer…")
+                prompt = build_synthesis_prompt(question, final_units, final_sources,
+                                                detailed=detailed, rejected=rejected)
+                record = {"attempt": attempt + 1, "prompt": prompt}
+                trace["attempts"].append(record)
+                try:
+                    draft = call_ollama(prompt, model=model, url=url,
+                                        num_predict=700 if detailed else 400, cancel=cancel)
+                except OllamaError as exc:
+                    record["error"] = str(exc)
+                    warnings.append(f"Rephrasing failed ({exc}); the source sentences are shown instead.")
+                    reason, path = f"the writing call failed: {exc}", "verbatim fallback"
+                    break
+                record["raw_reply"] = draft
+                draft, repairs = repair_citations(draft, final_units, embed=embed)
+                record["citation_repairs"] = repairs
+                record["repaired_reply"] = draft
+                sentence_records: list = []
+                problems = validate_answer(draft, final_units, question, embed=embed,
+                                           trace=sentence_records, required_ids=required)
+                record["sentences"] = sentence_records
+                record["problems"] = [{"code": p.code, "detail": p.detail} for p in problems]
+                drafts.append(draft)
+                if not problems:
+                    cited = sorted(cited_numbers(draft))
+                    mapping = {old: new for new, old in enumerate(cited, start=1)}
+                    text = renumber_citations(draft.strip(), mapping)
+                    final_units = [replace(u, source=mapping[u.source]) for u in final_units if u.source in mapping]
+                    final_sources = [final_sources[old - 1] for old in cited]
+                    answer_mode, path = "synthesized", "synthesized"
+                    reason = f"draft {attempt + 1} passed validation"
+                    break
+                rejected = [_rejection_note(p) for p in problems[:4]]
+                reason = "rejected: " + ", ".join(sorted({p.code for p in problems}))
+
+            if answer_mode != "synthesized" and drafts:
+                stage("Checking sentences…")
+                salvaged = salvage_draft(drafts[-1], final_units, question, embed=embed, required_ids=required)
+                trace["salvage"] = salvaged
+                if salvaged:
+                    cited = sorted(cited_numbers(salvaged))
+                    mapping = {old: new for new, old in enumerate(cited, start=1)}
+                    text = renumber_citations(salvaged, mapping)
+                    final_units = [replace(u, source=mapping[u.source]) for u in final_units if u.source in mapping]
+                    final_sources = [final_sources[old - 1] for old in cited]
+                    answer_mode, path = "synthesized", "salvaged"
+                    warnings.append(f"Sentences that could not be verified were removed ({reason}).")
+                else:
+                    # Neither draft is usable. When the question has essential sentences, answer
+                    # with exactly those (nothing is written, so nothing can be invented) and
+                    # accept the result only if it passes the same final validation.
+                    composed = compose_essential_answer(final_units, required)
+                    composed_problems = (validate_answer(composed, final_units, question, embed=embed,
+                                                         required_ids=required) if composed else ["nothing essential"])
+                    trace["composed"] = {"text": composed,
+                                         "problems": [getattr(p, "code", p) for p in composed_problems]}
+                    if composed and not composed_problems:
+                        cited = sorted(cited_numbers(composed))
+                        mapping = {old: new for new, old in enumerate(cited, start=1)}
+                        text = renumber_citations(composed, mapping)
+                        final_units = [replace(u, source=mapping[u.source]) for u in final_units if u.source in mapping]
+                        final_sources = [final_sources[old - 1] for old in cited]
+                        answer_mode, path = "extractive", "composed"
+                        warnings.append(f"The written summary was rejected ({reason}); "
+                                        "the key sentences of the document are quoted instead.")
+                    else:
+                        warnings.append(f"The written answer was rejected ({reason}); excerpts are shown instead.")
+                        path = "verbatim fallback"
+
+    if answer_mode == "extractive" and mode == "synthesize" and path != "composed":
+        return _excerpt_answer(
+            language, final_units, final_sources, unit_scores, force_lists, warnings, trace, required,
+            path=path, reason=reason, question=question,
         )
 
-    prompt = build_prompt(question, results)
-    return Answer(call_ollama(prompt, model=model, url=url), results)
+    expected = expected_item_count(checked_units)
+    runs = find_runs(checked_units)
+    if expected and runs and expected not in {len(run) for run in runs}:
+        found = max(len(run) for run in runs)
+        note = message("count_mismatch", language, expected=expected, found=found)
+        text = f"{text}\n\n{note}"
+        warnings.append(f"The text mentions {expected} items but {found} were retrieved.")
+
+    trace["final"] = {"path": path, "reason": reason, "mode": answer_mode}
+    return Answer(
+        text=text,
+        sources=final_sources,
+        mode=answer_mode,
+        supported=True,
+        warnings=tuple(warnings),
+        evidence=tuple(final_units),
+        trace=trace,
+    )
+
+
+def write_trace(trace: Optional[dict], directory: Optional[Path] = None) -> Optional[Path]:
+    """Save ``Answer.trace`` as JSON for debugging. It contains your document text, so it
+    stays on this computer, in the per-user folder next to the cache (never in the project)."""
+    if not trace:
+        return None
+    folder = Path(directory) if directory else default_cache_dir().parent / "logs"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / "last_answer.json"
+        target.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
+        return target
+    except OSError:
+        return None
+
+
+def describe_outcome(answer: Answer) -> str:
+    """One line saying how the answer was produced (shown in the GUI status bar)."""
+    path = (answer.trace or {}).get("final", {}).get("path", answer.mode)
+    if path == "no results reported":
+        return "The documents do not report a final research result; no excerpt is shown."
+    if path == "verbatim fallback":
+        reason = (answer.trace or {}).get("final", {}).get("reason", "")
+        return f"No verified summary could be written; a short quoted excerpt is shown ({reason})."
+    if not answer.supported:
+        return "The documents do not contain enough evidence."
+    if path == "synthesized":
+        return "Summary written from your documents and checked against them."
+    if path == "salvaged":
+        return "Summary checked sentence by sentence; unsupported sentences were removed."
+    if path == "composed":
+        return "No written summary was accepted; the document's key sentences are quoted in order, each with its source."
+    if path == "extractive":
+        return "Passages from your documents (extractive mode)."
+    return "Answer produced without a written summary."
 
 
 # --------------------------------------------------------------------------
@@ -629,10 +1453,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description="PaperNest AI engine check")
-    parser.add_argument("folder", help="folder containing PDF files")
+    parser.add_argument("folder", help="folder containing PDF and DOCX files")
     parser.add_argument("question", nargs="?", help="ask once; omit for a prompt loop")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--no-llm", action="store_true", help="show passages only")
+    parser.add_argument("--mode", choices=("extractive", "synthesize"), default=DEFAULT_ANSWER_MODE)
+    parser.add_argument("--debug", action="store_true", help="show the selected evidence sentences")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--offline", action="store_true",
                         help="never contact Hugging Face (model must be cached)")
@@ -655,31 +1481,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     print(f"{len(index)} chunks | cache hits {index.cache_hits}, "
           f"misses {index.cache_misses}")
-    for name, message in index.errors:
-        print(f"  could not read {name}: {message}")
+    for name, error in index.errors:
+        print(f"  could not read {name}: {error}")
     for name in index.no_text_files:
-        print(f"  no extractable text (scanned?): {name}")
+        print(f"  no extractable text (scanned PDF or empty document): {name}")
 
     def ask(question: str) -> None:
         if args.no_llm:
             for rank, result in enumerate(
                 search(index, question, embedder, top_k=args.top_k), start=1
             ):
-                chunk = result.chunk
-                print(f"\n[{rank}] {chunk.file} - PDF page {chunk.page} "
-                      f"(score {result.score:.3f})\n{chunk.text[:400]}")
+                print(f"\n[{rank}] {describe_source(result.chunk)} "
+                      f"(score {result.score:.3f})\n{result.chunk.text[:400]}")
             return
 
         try:
-            answer = answer_question(question, index, embedder, top_k=args.top_k)
+            answer = answer_question(
+                question, index, embedder, top_k=args.top_k, mode=args.mode
+            )
         except OllamaError as exc:
             print(f"\n{exc}")
             return
 
-        print(f"\n{answer.text}\n\n--- Sources ---")
-        for rank, result in enumerate(answer.sources, start=1):
-            print(f"[Source {rank}] {result.chunk.file} - PDF page "
-                  f"{result.chunk.page} (score {result.score:.3f})")
+        print(f"\n{answer.text}\n")
+        for warning in answer.warnings:
+            print(f"! {warning}")
+        if answer.sources:
+            print("--- Sources ---")
+        for number, result in enumerate(answer.sources, start=1):
+            print(f"[Source {number}] {describe_source(result.chunk)} (score {result.score:.3f})")
+        if args.debug:
+            saved = write_trace(answer.trace)
+            print(f"--- {describe_outcome(answer)}")
+            print(f"--- Full trace saved to: {saved}")
+            print(f"--- Evidence units (mode: {answer.mode}) ---")
+            for unit in answer.evidence:
+                print(f"E{unit.id} [Source {unit.source}] {unit.text}")
 
     if args.question:
         ask(args.question)

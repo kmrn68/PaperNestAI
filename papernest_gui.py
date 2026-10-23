@@ -1,20 +1,25 @@
 from __future__ import annotations
 
-import html
+import os
 import sys
 import traceback
+
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot, QByteArray
 from PySide6.QtGui import QTextCursor, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QTextEdit, QVBoxLayout,
     QWidget
 )
 
-from papernest_engine import SentenceEmbedder, build_index, answer_question
+from papernest_engine import (
+    AnswerCancelled, CancelToken, SentenceEmbedder, answer_question,
+    build_index, describe_outcome, write_trace,
+)
+from papernest_render import Transcript, load_show_sources, save_show_sources
 
 
 LOGO_SVG = b'''<svg xmlns="http://www.w3.org/2000/svg" width="240" height="190" viewBox="0 0 240 190">
@@ -66,19 +71,37 @@ class IndexWorker(QObject):
 
 
 class AskWorker(QObject):
+    """Find, check and cite the evidence for a question; the Stop button cancels it."""
+    stage = Signal(str)
     finished = Signal(str, object)
     failed = Signal(str)
+    cancelled = Signal(str)
 
     def __init__(self, question: str, index, embedder):
         super().__init__()
         self.question, self.index, self.embedder = question, index, embedder
+        self._cancel = CancelToken()
+
+    def cancel(self):
+        """Stop the work and close the active Ollama connection."""
+        self._cancel.cancel()
 
     @Slot()
     def run(self):
         try:
-            self.finished.emit(self.question, answer_question(self.question, self.index, self.embedder))
+            answer = answer_question(
+                self.question, self.index, self.embedder,
+                cancel=self._cancel, status=self.stage.emit,
+            )
+        except AnswerCancelled:
+            self.cancelled.emit(self.question)
         except Exception:
-            self.failed.emit(traceback.format_exc())
+            if self._cancel.is_set():
+                self.cancelled.emit(self.question)
+            else:
+                self.failed.emit(traceback.format_exc())
+        else:
+            self.finished.emit(self.question, answer)
 
 
 class PaperNestWindow(QMainWindow):
@@ -94,6 +117,7 @@ class PaperNestWindow(QMainWindow):
         self.index_worker = self.ask_worker = None
         self.busy = False
         self.index_count = 0
+        self._streaming_answer = False
 
         root = QWidget()
         root.setObjectName("root")
@@ -154,7 +178,7 @@ class PaperNestWindow(QMainWindow):
         folder_heading = QLabel("Your research library")
         folder_heading.setObjectName("sectionTitle")
         folder_info.addWidget(folder_heading)
-        self.folder_label = QLabel("Choose a folder containing your PDF papers")
+        self.folder_label = QLabel("Choose a folder containing PDF and Word papers")
         self.folder_label.setObjectName("muted")
         self.folder_label.setWordWrap(True)
         folder_info.addWidget(self.folder_label)
@@ -196,6 +220,13 @@ class PaperNestWindow(QMainWindow):
         self.question.returnPressed.connect(self.send_question)
         input_layout.addWidget(self.question)
 
+        self.transcript = Transcript()
+        self.sources_box = QCheckBox("Show sources / نمایش منابع")
+        self.sources_box.setObjectName("sourcesBox")
+        self.sources_box.setChecked(load_show_sources())      # default: hidden
+        self.sources_box.toggled.connect(self.on_sources_toggled)
+        input_layout.addWidget(self.sources_box)
+
         action_row = QHBoxLayout()
         self.status = QLabel("Choose a folder to get started.")
         self.status.setObjectName("statusBar")
@@ -207,12 +238,18 @@ class PaperNestWindow(QMainWindow):
         self.ask_button.clicked.connect(self.send_question)
         self.ask_button.setEnabled(False)
         action_row.addWidget(self.ask_button)
+        self.stop_button = QPushButton("■ Stop")
+        self.stop_button.setObjectName("stopButton")
+        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_answer)
+        action_row.addWidget(self.stop_button)
         input_layout.addLayout(action_row)
         layout.addWidget(input_card)
 
         # Keep these labels for the indexing callbacks, without adding extra clutter.
         self.index_label = QLabel("0 searchable text chunks")
-        self.index_state = QLabel("Waiting for PDFs")
+        self.index_state = QLabel("Waiting for documents")
         self.index_label.hide()
         self.index_state.hide()
 
@@ -257,14 +294,15 @@ class PaperNestWindow(QMainWindow):
     def choose_folder(self):
         if self.busy:
             return
-        folder = QFileDialog.getExistingDirectory(self, "Choose your research PDF folder", self.folder or str(Path.home()))
+        folder = QFileDialog.getExistingDirectory(self, "Choose your research documents folder", self.folder or str(Path.home()))
         if not folder:
             return
         self.folder = folder
         self.folder_label.setText(folder)
         self.index = self.embedder = None
+        self.transcript.clear()
         self.answer.clear()
-        self.index_label.setText("Indexing PDFs…")
+        self.index_label.setText("Indexing documents…")
         self.index_state.setText("● Indexing in progress")
         self.index_state.setStyleSheet("color:#b7791f")
         self.start_indexing()
@@ -275,7 +313,7 @@ class PaperNestWindow(QMainWindow):
         self.busy = True
         self.folder_button.setEnabled(False)
         self.ask_button.setEnabled(False)
-        self.status.setText("Indexing PDFs. The first run may take a while while the local embedding model loads…")
+        self.status.setText("Indexing PDF and Word documents. The first run may take a while while the local embedding model loads…")
         self.index_thread = QThread(self)
         self.index_worker = IndexWorker(self.folder)
         self.index_worker.moveToThread(self.index_thread)
@@ -292,7 +330,7 @@ class PaperNestWindow(QMainWindow):
 
     @Slot(int, int, str)
     def on_index_progress(self, done: int, total: int, name: str):
-        self.status.setText(f"Indexing PDF {done + 1}/{total}: {name}" if name else "Finishing index…")
+        self.status.setText(f"Indexing document {done + 1}/{total}: {name}" if name else "Finishing index…")
 
     @Slot(object, object)
     def on_index_finished(self, index, embedder):
@@ -300,6 +338,7 @@ class PaperNestWindow(QMainWindow):
         self.busy = False
         self.folder_button.setEnabled(True)
         self.ask_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
         self.index_count = len(index)
         self.index_label.setText(f"{len(index)} searchable text chunks")
         if len(index) == 0:
@@ -307,7 +346,7 @@ class PaperNestWindow(QMainWindow):
             self.index_state.setStyleSheet("color:#b91c1c")
             details = "No readable PDF text was found."
             if index.no_text_files:
-                details += "\nSome PDFs may be scanned and need OCR."
+                details += "\nSome PDFs may be scanned and need OCR; Word files may be empty or unreadable."
             if index.errors:
                 details += "\n\nFiles with errors:\n" + "\n".join(f"• {n}: {m}" for n, m in index.errors)
             self.status.setText(details)
@@ -316,7 +355,7 @@ class PaperNestWindow(QMainWindow):
         self.index_state.setStyleSheet("color:#07845b;font-weight:600")
         summary = f"Index ready · {len(index)} searchable text chunks · cache hits {index.cache_hits}, newly indexed {index.cache_misses}."
         if index.no_text_files:
-            summary += f" PDFs that may need OCR: {len(index.no_text_files)}."
+            summary += f" documents with no extractable text: {len(index.no_text_files)}."
         if index.errors:
             summary += f" Files with errors: {len(index.errors)}."
         self.status.setText(summary)
@@ -325,8 +364,11 @@ class PaperNestWindow(QMainWindow):
     @Slot(str)
     def on_worker_failed(self, details: str):
         self.busy = False
+        self._streaming_answer = False
+        self._stream_preview_started = False
         self.folder_button.setEnabled(True)
         self.ask_button.setEnabled(self.index is not None)
+        self.stop_button.setEnabled(False)
         self.status.setText("Something went wrong. See the error details.")
         QMessageBox.critical(self, "PaperNest AI error", "The operation failed:\n\n" + details[-5000:])
 
@@ -335,64 +377,89 @@ class PaperNestWindow(QMainWindow):
         if not question or self.busy:
             return
         if self.index is None or self.embedder is None:
-            QMessageBox.information(self, "Choose a PDF folder first", "Choose a folder and wait until indexing is complete.")
+            QMessageBox.information(self, "Choose a document folder first", "Choose a folder containing PDF or DOCX files and wait until indexing is complete.")
             return
         self.question.clear()
         self.add_message("user", question)
         self.busy = True
+        self._streaming_answer = True
         self.folder_button.setEnabled(False)
         self.ask_button.setEnabled(False)
-        self.status.setText("Searching your documents and preparing an answer…")
+        self.stop_button.setEnabled(True)
+        self.status.setText("Searching your documents…")
         self.ask_thread = QThread(self)
         self.ask_worker = AskWorker(question, self.index, self.embedder)
         self.ask_worker.moveToThread(self.ask_thread)
         self.ask_thread.started.connect(self.ask_worker.run)
+        self.ask_worker.stage.connect(self.on_answer_stage)
         self.ask_worker.finished.connect(self.on_answer_finished)
         self.ask_worker.failed.connect(self.on_worker_failed)
+        self.ask_worker.cancelled.connect(self.on_answer_cancelled)
         self.ask_worker.finished.connect(self.ask_thread.quit)
         self.ask_worker.failed.connect(self.ask_thread.quit)
+        self.ask_worker.cancelled.connect(self.ask_thread.quit)
         self.ask_thread.finished.connect(self.ask_worker.deleteLater)
         self.ask_thread.finished.connect(self.ask_thread.deleteLater)
         self.ask_thread.finished.connect(self.clear_ask_thread)
         self.ask_thread.start()
 
+    @Slot(str)
+    def on_answer_stage(self, message: str):
+        if self.busy:
+            self.status.setText(f"{message} Press Stop to cancel.")
+
     @Slot(str, object)
     def on_answer_finished(self, question: str, result):
         self.busy = False
+        self._streaming_answer = False
+        self._stream_preview_started = False
         self.folder_button.setEnabled(True)
         self.ask_button.setEnabled(True)
-        self.status.setText("Ready · Answer generated locally.")
-        self.add_message("assistant", result.text, result.sources)
+        self.stop_button.setEnabled(False)
+        outcome = describe_outcome(result)
+        if os.environ.get("PAPERNEST_DEBUG"):
+            saved = write_trace(result.trace)
+            outcome += f"  [debug trace: {saved}]"
+        self.status.setText("Ready · " + outcome)
+        self.add_message("assistant", result.text, result)
 
-    def add_message(self, role: str, text: str, sources=None):
-        # By default, show only the answer text. Source details remain available
-        # internally and can be exposed later when a user explicitly asks.
-        safe_text = html.escape(text).replace("\n", "<br>")
-        rtl = self.contains_rtl(text)
-        direction = "rtl" if rtl else "ltr"
-        align = "right" if rtl else "left"
+    @Slot()
+    def stop_answer(self):
+        worker = self.ask_worker
+        if worker is None or not self.busy:
+            return
+        self.stop_button.setEnabled(False)
+        self.status.setText("Stopping generation…")
+        worker.cancel()
 
-        if role == "user":
-            heading, color = "You", "#3159c9"
-        elif role == "assistant":
-            heading, color = "PaperNest AI", "#087f70"
-        else:
-            heading, color = "PaperNest AI", "#64748b"
+    @Slot(str)
+    def on_answer_cancelled(self, question: str):
+        self.busy = False
+        self._streaming_answer = False
+        self._stream_preview_started = False
+        self.folder_button.setEnabled(True)
+        self.ask_button.setEnabled(self.index is not None)
+        self.stop_button.setEnabled(False)
+        self.status.setText("Answer generation stopped. You can ask another question.")
+        self.add_message("system", "Generation stopped. No partial answer was saved.")
 
-        block = (
-            f'<p style="margin:14px 0 5px;color:{color};font-weight:700;font-size:14px">{heading}</p>'
-            f'<p dir="{direction}" style="color:#17243b;text-align:{align};line-height:1.8;margin-top:3px">{safe_text}</p>'
-            '<hr style="color:#e8edf5">'
-        )
+    def add_message(self, role: str, text: str, answer=None):
+        """Store the message and draw the conversation with the current setting."""
+        self.transcript.add(role, text, answer)
+        self.render_conversation()
+
+    def render_conversation(self):
+        self.answer.setHtml(self.transcript.html(self.sources_box.isChecked()))
         cursor = self.answer.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertHtml(block)
         self.answer.setTextCursor(cursor)
         self.answer.ensureCursorVisible()
 
-    @staticmethod
-    def contains_rtl(text: str) -> bool:
-        return any("\u0590" <= c <= "\u08ff" or "\ufb1d" <= c <= "\ufdff" or "\ufe70" <= c <= "\ufeff" for c in text)
+    @Slot(bool)
+    def on_sources_toggled(self, checked: bool):
+        """Only redraws the stored answers: nothing is re-indexed or regenerated."""
+        save_show_sources(checked)
+        self.render_conversation()
 
     @Slot()
     def clear_index_thread(self):
@@ -457,6 +524,7 @@ class PaperNestWindow(QMainWindow):
             font-weight: 600;
         }
         QPushButton#secondaryButton:hover { background: #e2edff; }
+        QCheckBox#sourcesBox { color: #475569; spacing: 8px; }
         QPushButton#askButton {
             background: #2457c5;
             color: white;
@@ -466,6 +534,16 @@ class PaperNestWindow(QMainWindow):
             font-weight: 700;
         }
         QPushButton#askButton:hover { background: #1948ad; }
+        QPushButton#stopButton {
+            background: #fff1f2;
+            color: #be123c;
+            border: 1px solid #fecdd3;
+            border-radius: 10px;
+            padding: 11px 16px;
+            font-weight: 700;
+        }
+        QPushButton#stopButton:hover { background: #ffe4e6; }
+        QPushButton#stopButton:disabled { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; }
         QPushButton#askButton:disabled, QPushButton#secondaryButton:disabled {
             background: #a7b9df;
             color: #f8fbff;
