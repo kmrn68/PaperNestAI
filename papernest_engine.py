@@ -608,6 +608,7 @@ def build_index(
     cache_dir: Optional[Path | str] = None,
     use_cache: bool = True,
     progress: Optional[ProgressCallback] = None,
+    cancel: Optional[CancelToken] = None,
 ) -> Index:
     """Index every supported PDF and DOCX document below ``folder``.
 
@@ -617,7 +618,9 @@ def build_index(
 
     A document that cannot be read is recorded in ``Index.errors`` and skipped.
     ``progress(done, total, current_file)`` is called before each file and once
-    more at the end with ``done == total`` and an empty file name.
+    more at the end with ``done == total`` and an empty file name. ``cancel`` is
+    checked between files (``AnswerCancelled`` is raised); files that were
+    already finished stay in the cache.
     """
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
@@ -637,6 +640,8 @@ def build_index(
     blocks: list[np.ndarray] = []
 
     for number, document_path in enumerate(documents):
+        if cancel:
+            cancel.raise_if_set()
         display = document_path.relative_to(folder).as_posix()
         if progress:
             progress(number, len(documents), display)
@@ -877,6 +882,46 @@ def call_ollama(
     if not text:
         raise OllamaError("Ollama returned an empty answer.")
     return text
+
+
+_OLLAMA_HELP = {
+    "not_running": {
+        "en": "PaperNest could not reach Ollama.\n1. Install it from https://ollama.com\n2. Start the Ollama app (or run: ollama serve)\n3. Ask your question again.",
+        "pt": "O PaperNest não conseguiu se conectar ao Ollama.\n1. Instale em https://ollama.com\n2. Abra o app Ollama (ou execute: ollama serve)\n3. Faça a pergunta de novo.",
+        "fa": "اتصال به Ollama برقرار نشد.\n۱. آن را از https://ollama.com نصب کنید\n۲. برنامهٔ Ollama را باز کنید (یا اجرا کنید: ollama serve)\n۳. پرسش خود را دوباره بفرستید.",
+    },
+    "model_missing": {
+        "en": "Ollama is running, but the model {model} is not installed.\nRun: ollama pull {model}\nThen ask your question again.",
+        "pt": "O Ollama está em execução, mas o modelo {model} não está instalado.\nExecute: ollama pull {model}\nDepois faça a pergunta de novo.",
+        "fa": "برنامهٔ Ollama اجرا شده است، اما مدل {model} نصب نیست.\nاجرا کنید: ollama pull {model}\nسپس پرسش خود را دوباره بفرستید.",
+    },
+    "timeout": {
+        "en": "Ollama took too long to reply. The model may still be loading. Wait a moment and ask again.",
+        "pt": "O Ollama demorou demais para responder. O modelo pode estar carregando. Aguarde um pouco e pergunte de novo.",
+        "fa": "پاسخ Ollama بیش از حد طول کشید. شاید مدل هنوز در حال بارگذاری است. کمی صبر کنید و دوباره بپرسید.",
+    },
+    "other": {
+        "en": "Ollama could not complete the request: {detail}",
+        "pt": "O Ollama não conseguiu concluir o pedido: {detail}",
+        "fa": "درخواست در Ollama کامل نشد: {detail}",
+    },
+}
+
+
+def describe_ollama_error(error: OllamaError, question: str = "", model: str = OLLAMA_MODEL) -> str:
+    """A message for the user, in the question's language, saying what to do about ``error``."""
+    cause = error.__cause__
+    text = str(error)
+    if isinstance(cause, requests.exceptions.ReadTimeout):
+        kind = "timeout"
+    elif isinstance(cause, requests.exceptions.ConnectionError):
+        kind = "not_running"
+    elif "HTTP 404" in text and "model" in text.lower():
+        kind = "model_missing"
+    else:
+        kind = "other"
+    template = _OLLAMA_HELP[kind][detect_language(question)]
+    return template.format(model=model, detail=text[:300])
 
 
 # --------------------------------------------------------------------------

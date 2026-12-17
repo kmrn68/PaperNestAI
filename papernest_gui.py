@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import traceback
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot, QByteArray
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot, QByteArray
 from PySide6.QtGui import QTextCursor, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -16,11 +17,14 @@ from PySide6.QtWidgets import (
 )
 
 from papernest_engine import (
-    AnswerCancelled, CancelToken, SentenceEmbedder, answer_question,
-    build_index, describe_outcome, write_trace,
+    AnswerCancelled, CancelToken, OllamaError, SentenceEmbedder, answer_question,
+    build_index, describe_ollama_error, describe_outcome, write_trace,
 )
 from papernest_render import Transcript, load_show_sources, save_show_sources
 
+
+# How long closing the window waits for background work before the process exits anyway.
+SHUTDOWN_GRACE_SECONDS = 5.0
 
 LOGO_SVG = b'''<svg xmlns="http://www.w3.org/2000/svg" width="240" height="190" viewBox="0 0 240 190">
 <defs><linearGradient id="blue" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#58b7ff"/><stop offset="1" stop-color="#2446d8"/></linearGradient></defs>
@@ -54,20 +58,28 @@ class IndexWorker(QObject):
     progress = Signal(int, int, str)
     finished = Signal(object, object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, folder: str):
         super().__init__()
         self.folder = folder
+        self._cancel = CancelToken()
+
+    def cancel(self):
+        self._cancel.cancel()
 
     @Slot()
     def run(self):
         try:
             embedder = SentenceEmbedder()
-            index = build_index(self.folder, embedder,
+            index = build_index(self.folder, embedder, cancel=self._cancel,
                                 progress=lambda done, total, name: self.progress.emit(done, total, name))
-            self.finished.emit(index, embedder)
+        except AnswerCancelled:
+            self.cancelled.emit()
         except Exception:
             self.failed.emit(traceback.format_exc())
+        else:
+            self.finished.emit(index, embedder)
 
 
 class AskWorker(QObject):
@@ -76,6 +88,7 @@ class AskWorker(QObject):
     finished = Signal(str, object)
     failed = Signal(str)
     cancelled = Signal(str)
+    unavailable = Signal(str, str)
 
     def __init__(self, question: str, index, embedder):
         super().__init__()
@@ -95,6 +108,11 @@ class AskWorker(QObject):
             )
         except AnswerCancelled:
             self.cancelled.emit(self.question)
+        except OllamaError as exc:
+            if self._cancel.is_set():
+                self.cancelled.emit(self.question)
+            else:
+                self.unavailable.emit(self.question, describe_ollama_error(exc, self.question))
         except Exception:
             if self._cancel.is_set():
                 self.cancelled.emit(self.question)
@@ -118,6 +136,7 @@ class PaperNestWindow(QMainWindow):
         self.busy = False
         self.index_count = 0
         self._streaming_answer = False
+        self._close_deadline: float | None = None
 
         root = QWidget()
         root.setObjectName("root")
@@ -323,6 +342,7 @@ class PaperNestWindow(QMainWindow):
         self.index_worker.failed.connect(self.on_worker_failed)
         self.index_worker.finished.connect(self.index_thread.quit)
         self.index_worker.failed.connect(self.index_thread.quit)
+        self.index_worker.cancelled.connect(self.index_thread.quit)
         self.index_thread.finished.connect(self.index_worker.deleteLater)
         self.index_thread.finished.connect(self.index_thread.deleteLater)
         self.index_thread.finished.connect(self.clear_index_thread)
@@ -395,6 +415,8 @@ class PaperNestWindow(QMainWindow):
         self.ask_worker.finished.connect(self.on_answer_finished)
         self.ask_worker.failed.connect(self.on_worker_failed)
         self.ask_worker.cancelled.connect(self.on_answer_cancelled)
+        self.ask_worker.unavailable.connect(self.on_ollama_unavailable)
+        self.ask_worker.unavailable.connect(self.ask_thread.quit)
         self.ask_worker.finished.connect(self.ask_thread.quit)
         self.ask_worker.failed.connect(self.ask_thread.quit)
         self.ask_worker.cancelled.connect(self.ask_thread.quit)
@@ -442,6 +464,50 @@ class PaperNestWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.status.setText("Answer generation stopped. You can ask another question.")
         self.add_message("system", "Generation stopped. No partial answer was saved.")
+
+    @Slot(str, str)
+    def on_ollama_unavailable(self, question: str, help_text: str):
+        """Ollama is off, missing the model or too slow: explain it and keep the question."""
+        self.busy = False
+        self._streaming_answer = False
+        self.folder_button.setEnabled(True)
+        self.ask_button.setEnabled(self.index is not None)
+        self.stop_button.setEnabled(False)
+        self.status.setText("The local model is not available. Your question was kept.")
+        if not self.question.text():
+            self.question.setText(question)
+        self.add_message("system", help_text)
+
+    def closeEvent(self, event):
+        """Never destroy a running QThread: cancel the work and close once it has stopped.
+
+        A step that cannot be interrupted (loading the embedding model, for example)
+        gets SHUTDOWN_GRACE_SECONDS; after that the process exits. Cache files are
+        written atomically, so this cannot leave a half-written entry in use.
+        """
+        running = [t for t in (self.index_thread, self.ask_thread) if t is not None and t.isRunning()]
+        if not running:
+            event.accept()
+            return
+        event.ignore()
+        if self._close_deadline is not None:
+            return
+        for worker in (self.index_worker, self.ask_worker):
+            if worker is not None:
+                worker.cancel()
+        self._close_deadline = time.monotonic() + SHUTDOWN_GRACE_SECONDS
+        self.hide()
+        QTimer.singleShot(100, self._finish_close)
+
+    def _finish_close(self):
+        threads = (self.index_thread, self.ask_thread)
+        if not any(t is not None and t.isRunning() for t in threads):
+            self.close()
+            QApplication.instance().quit()
+        elif time.monotonic() >= self._close_deadline:
+            os._exit(0)
+        else:
+            QTimer.singleShot(100, self._finish_close)
 
     def add_message(self, role: str, text: str, answer=None):
         """Store the message and draw the conversation with the current setting."""

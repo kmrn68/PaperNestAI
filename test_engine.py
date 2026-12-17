@@ -1977,5 +1977,40 @@ class WordDocumentTests(TempDirTestCase):
         self.assertEqual({c.file for c in chunks}, {"paper.pdf", "sub/notes.docx"})
 
 
+class OllamaHelpTests(unittest.TestCase):
+    def error(self, cause=None, text="boom"):
+        exc = engine.OllamaError(text)
+        exc.__cause__ = cause
+        return exc
+
+    def test_not_running(self):
+        message = engine.describe_ollama_error(self.error(requests.exceptions.ConnectionError()), "What is it?")
+        self.assertIn("could not reach Ollama", message)
+
+    def test_model_not_installed(self):
+        message = engine.describe_ollama_error(self.error(text="Ollama returned HTTP 404: model not found"), "What is it?")
+        self.assertIn("ollama pull qwen2.5:3b", message)
+
+    def test_timeout(self):
+        message = engine.describe_ollama_error(self.error(requests.exceptions.ReadTimeout()), "What is it?")
+        self.assertIn("too long", message)
+
+    def test_message_follows_the_question_language(self):
+        message = engine.describe_ollama_error(self.error(requests.exceptions.ConnectionError()), "هدف پژوهش چیست؟")
+        self.assertIn("برقرار نشد", message)
+
+
+class CancellableIndexingTests(TempDirTestCase):
+    def test_a_cancelled_token_stops_indexing(self):
+        document = WordDocument()
+        document.add_paragraph("A paragraph with enough words to be indexed as text.")
+        folder = Path(tempfile.mkdtemp())
+        document.save(str(folder / "a.docx"))
+        token = engine.CancelToken()
+        token.cancel()
+        with self.assertRaises(engine.AnswerCancelled):
+            engine.build_index(folder, FakeEmbedder(), use_cache=False, cancel=token)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
