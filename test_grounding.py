@@ -2,7 +2,7 @@
 
 Run from the project folder with:
 
-    C:\\Users\\Kamran\\anaconda3\\python.exe -m unittest test_grounding -v
+    python -m unittest test_grounding -v
 """
 
 import unittest

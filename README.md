@@ -94,4 +94,8 @@ See [CHANGELOG.md](CHANGELOG.md) for recent changes and further known issues.
 
 ## Status
 
-Personal project under active development.
+Personal project under active development. Early prototypes are kept in [`legacy/`](legacy/).
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE). PaperNest uses [PyMuPDF](https://github.com/pymupdf/PyMuPDF), which is AGPL-licensed.

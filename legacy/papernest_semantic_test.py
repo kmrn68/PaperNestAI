@@ -6,7 +6,7 @@ from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 
 # PaperNest AI: multilingual semantic search
-FOLDER = Path(r"C:\Users\Kamran\PaperNestAI\papers")
+FOLDER = Path(__file__).resolve().parents[1] / "papers"
 MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 TOP_K = 5
 

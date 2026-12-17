@@ -1,6 +1,6 @@
 """Tests for papernest_render: optional sources, settings and file-name display.
 
-Run with:  C:\\Users\\Kamran\\anaconda3\\python.exe -m unittest test_engine test_grounding test_render -v
+Run with:  python -m unittest test_engine test_grounding test_render -v
 No window, model or network is used.
 """
 

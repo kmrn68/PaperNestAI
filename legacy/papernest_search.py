@@ -8,7 +8,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 
-PAPER_FOLDER = Path(__file__).resolve().parent / "papers"
+PAPER_FOLDER = Path(__file__).resolve().parents[1] / "papers"
 
 
 def clean_text(text):

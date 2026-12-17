@@ -6,7 +6,7 @@ import fitz
 import requests
 
 MODEL = "qwen2.5:3b"
-PAPERS_DIR = Path(__file__).parent / "papers"
+PAPERS_DIR = Path(__file__).resolve().parents[1] / "papers"
 OLLAMA_URL = "http://localhost:11434/api/generate"
 
 

@@ -2,7 +2,7 @@
 
 Run from the project folder with:
 
-    C:\\Users\\Kamran\\anaconda3\\python.exe -m unittest test_engine test_grounding -v
+    python -m unittest test_engine test_grounding -v
 
 The tests never download a model, never start the GUI and never contact Ollama:
 the embedding model is replaced by a small fake and the HTTP call is mocked.

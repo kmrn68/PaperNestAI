@@ -4,6 +4,10 @@
 
 ### Added
 - README with installation, usage, privacy notes and a screenshot; `requirements.txt`.
+- AGPL-3.0 license.
+
+### Changed
+- Early prototype scripts moved to `legacy/`; personal file paths removed from the code.
 
 ### Fixed
 - Answer validation rejects a draft that drops a negation present in its source sentence (English, Portuguese, Persian).
