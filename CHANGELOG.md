@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- README with installation, usage, privacy notes and a screenshot; `requirements.txt`.
+
 ### Fixed
 - Answer validation rejects a draft that drops a negation present in its source sentence (English, Portuguese, Persian).
 - Answer validation rejects reversed direction words from a fixed list (increased/decreased, higher/lower, and Portuguese and Persian equivalents).
