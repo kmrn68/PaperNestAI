@@ -221,6 +221,11 @@ def detect_language(text: str) -> str:
 
 
 MESSAGES = {
+    "cross_language": {
+        "en": "I found passages that look relevant, but they are written in a different script from your question, and PaperNest cannot yet check a written answer across languages. The passages are quoted below as they appear. For a written answer, ask in the language of the document.",
+        "pt": "Encontrei trechos que parecem relevantes, mas eles estão em uma escrita diferente da sua pergunta, e o PaperNest ainda não consegue verificar uma resposta redigida entre idiomas. Os trechos estão citados abaixo como aparecem. Para uma resposta redigida, pergunte no idioma do documento.",
+        "fa": "بخش‌هایی پیدا شد که مرتبط به نظر می‌رسند، اما زبان آن‌ها با زبان پرسش شما فرق دارد و PaperNest هنوز نمی‌تواند پاسخ نوشته‌شده به زبان دیگر را با سند تطبیق دهد. این بخش‌ها به همان صورت اصلی در ادامه نقل شده‌اند. برای دریافت پاسخ نوشته‌شده، به زبان سند بپرسید.",
+    },
     "insufficient": {
         "en": "The indexed documents do not contain enough evidence to answer this question.",
         "pt": "Os documentos indexados não contêm evidências suficientes para responder a esta pergunta.",
@@ -252,6 +257,30 @@ MESSAGES = {
 
 def message(key: str, language: str, **values) -> str:
     return MESSAGES[key].get(language, MESSAGES[key]["en"]).format(**values)
+
+
+# --------------------------------------------------------------------------
+# Text addressed to the model
+# --------------------------------------------------------------------------
+
+# Deliberately narrow: an order to drop earlier instructions, or a role reassignment.
+# It catches common wordings in English, Persian and Portuguese and nothing cleverer.
+_INJECTION_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|of|the|your|these|those)\s+)*"
+    r"(?:(?:previous|prior|above|earlier|preceding|system)\s+(?:instructions?|prompts?|messages?|rules)"
+    r"|instructions?\s+(?:above|before))",
+    r"\byou are now (?:a|an)\s+(?:\w+\s+){0,3}(?:assistant|ai|chatbot|language model)\b",
+    r"\b(?:ignore|desconsidere|esqueça|esqueca)\s+(?:(?:todas|as|suas|essas)\s+)*"
+    r"(?:instruções|instrucoes)\s+(?:anteriores|acima)",
+    r"(?:دستورات|دستورها|دستورالعمل\s?ها)(?:ی)?\s+(?:قبلی|قبل|بالا|پیشین)\s+را\s+"
+    r"(?:نادیده\s+بگیر|فراموش\s+کن)",
+))
+
+
+def looks_like_injection(text: str) -> bool:
+    """True when ``text`` contains a common "ignore your instructions" style order."""
+    flat = " ".join(text.replace("\u200c", " ").replace("ي", "ی").split())
+    return any(p.search(flat) for p in _INJECTION_PATTERNS)
 
 
 # --------------------------------------------------------------------------
