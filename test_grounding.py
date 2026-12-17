@@ -760,5 +760,116 @@ class FragmentAndScopeTests(unittest.TestCase):
         self.assertEqual(set(removed), {1, 2, 3})
 
 
+def _units(*texts):
+    return [EvidenceUnit(i + 1, 1, 0, i, t) for i, t in enumerate(texts)]
+
+
+class ContradictionTests(unittest.TestCase):
+    """Regression tests: drafts that reuse the source's words but change its meaning."""
+
+    def assert_rejected(self, evidence, draft):
+        problems = g.validate_answer(f"{draft} [Source 1]", _units(evidence))
+        self.assertIn("unsupported", [p.code for p in problems], draft)
+
+    def assert_accepted(self, evidence, draft):
+        self.assertEqual(g.validate_answer(f"{draft} [Source 1]", _units(evidence)), [], draft)
+
+    def test_dropped_negation(self):
+        self.assert_rejected("The proposed controller is not stable under high gas flow conditions.",
+                             "The proposed controller is stable under high gas flow conditions.")
+
+    def test_dropped_contracted_negation(self):
+        self.assert_rejected("The proposed controller isn't stable under high gas flow conditions.",
+                             "The proposed controller is stable under high gas flow conditions.")
+
+    def test_dropped_negation_portuguese(self):
+        self.assert_rejected("O controlador proposto não permanece estável com alta vazão de gás.",
+                             "O controlador proposto permanece estável com alta vazão de gás.")
+
+    def test_dropped_negation_persian(self):
+        self.assert_rejected("رابطه بین آموزش و عملکرد دانشجویان معنادار نیست.",
+                             "رابطه بین آموزش و عملکرد دانشجویان معنادار است.")
+
+    def test_negation_kept(self):
+        s = "The proposed controller is not stable under high gas flow conditions."
+        self.assert_accepted(s, s)
+
+    def test_negation_in_another_sentence_does_not_leak(self):
+        self.assert_accepted("The survey used 40 questions. The pilot was not published.",
+                             "The survey used 40 questions.")
+
+    def test_numbers_swapped(self):
+        self.assert_rejected("Accuracy was 72 percent for model Alpha and 91 percent for model Beta.",
+                             "Accuracy was 91 percent for model Alpha and 72 percent for model Beta.")
+
+    def test_names_swapped_around_numbers(self):
+        self.assert_rejected("Accuracy was 72 percent for model Alpha and 91 percent for model Beta.",
+                             "Accuracy was 72 percent for model Beta and 91 percent for model Alpha.")
+
+    def test_decimals_swapped(self):
+        self.assert_rejected("The error fell to 2.5 percent after 5.2 hours of training.",
+                             "The error fell to 5.2 percent after 2.5 hours of training.")
+
+    def test_decimal_is_one_number(self):
+        self.assert_rejected("The error was 2.5 percent in the final training run.",
+                             "The error was 5.2 percent in the final training run.")
+
+    def test_persian_decimal_matches_ascii(self):
+        self.assertIsNone(g.unsupported_reason("خطای مدل ۲٫۵ درصد بود.", "خطای مدل 2.5 درصد بود."))
+
+    def test_numbers_in_original_order(self):
+        s = "Accuracy was 72 percent for model Alpha and 91 percent for model Beta."
+        self.assert_accepted(s, s)
+
+    def test_increase_to_decrease(self):
+        self.assert_rejected("Treatment increased mortality among elderly patients in the cohort.",
+                             "Treatment decreased mortality among elderly patients in the cohort.")
+
+    def test_higher_to_lower(self):
+        self.assert_rejected("Scores were higher in the experimental group after the course.",
+                             "Scores were lower in the experimental group after the course.")
+
+    def test_increase_to_decrease_persian(self):
+        self.assert_rejected("آموزش باعث افزایش عملکرد دانشجویان گروه آزمایش شد.",
+                             "آموزش باعث کاهش عملکرد دانشجویان گروه آزمایش شد.")
+
+    def test_increase_to_decrease_portuguese(self):
+        self.assert_rejected("O tratamento aumentou a mortalidade entre os pacientes idosos.",
+                             "O tratamento diminuiu a mortalidade entre os pacientes idosos.")
+
+    def test_same_direction_other_inflection(self):
+        self.assert_accepted("Treatment increased mortality among elderly patients in the cohort.",
+                             "Treatment increased the mortality among elderly patients in the cohort.")
+
+
+class AttributionRegressionTests(unittest.TestCase):
+    """Dates and numeric references must not turn the paper's own sentences into prior work."""
+
+    def test_own_work(self):
+        for text in (
+            "We trained the model on 12000 images (March 2024).",
+            "We used the Adam optimizer [12] with a learning rate of 0.001.",
+            "The model was optimized with Adam [12].",
+            "Data were collected from 120 students (2023).",
+            "The survey ran in two waves (Spring 2022).",
+            "داده‌ها از ۱۲۰ دانشجو گردآوری شد (مهر ۱۴۰۲).",
+        ):
+            self.assertNotEqual(g.attribution(text), "other", text)
+
+    def test_other_work(self):
+        for text in (
+            "Smith (2010) used a randomized experiment.",
+            "A randomized experiment was used (Smith, 2010).",
+            "A randomized experiment was used (Smith and Jones 2010).",
+            "Lee et al. trained a similar network.",
+            "In [12], a convolutional network was trained.",
+            "[12] proposed a convolutional network.",
+            "Zhang [7] showed that dropout helps.",
+            "احمدی (۱۳۹۰) روش تجربی را به کار برد.",
+            "روش تجربی به کار رفت (خاتمی، ۱۳۹۲).",
+        ):
+            self.assertEqual(g.attribution(text), "other", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

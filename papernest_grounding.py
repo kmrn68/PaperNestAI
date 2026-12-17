@@ -604,10 +604,30 @@ def complete_selection(
 # --------------------------------------------------------------------------
 
 _YEAR = r"(?:19|20|13|14)[0-9]{2}|(?:۱۹|۲۰|۱۳|۱۴)[۰-۹]{2}"
+_ET_AL = r"\bet\s+al\b|و\s+همکاران|\be\s+colaboradores"
+_MONTHS = (
+    "january|february|march|april|may|june|july|august|september|october|november|december|"
+    "jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|spring|summer|autumn|fall|winter|"
+    "janeiro|fevereiro|março|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|"
+    "فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند|بهار|تابستان|پاییز|زمستان|سال"
+)
+_NUMERIC_REF = r"\[\s*\d{1,3}(?:\s*[,،\-–]\s*\d{1,3})*\s*\]"
+_REPORTING_VERBS = (
+    r"propos\w+|show(?:ed|s|n)?|found|report\w+|introduc\w+|demonstrat\w+|present(?:ed|s)?|develop\w+|"
+    r"use[ds]?|appl(?:ied|ies)|stud(?:ied|ies)|investigat\w+|argue[ds]?|trained"
+)
+# A year in brackets is a citation only next to an author: "(Smith, 2010)", "Smith (2010)",
+# "احمدی (۱۳۹۰)". A date such as "(March 2024)" or "students (2023)" is not. A numeric
+# reference such as [12] is a citation of someone's *study* only when the sentence talks
+# about that work ("In [12], ...", "Zhang [7] showed"); "we used Adam [12]" is our method.
 _OTHER_WORK = re.compile(
-    rf"\([^()]{{0,70}}?(?:{_YEAR})[a-z]?\s*\)"          # (Smith, 2010)  (خاتمی، ۱۳۹۲)
-    r"|\[\s*\d{1,3}(?:\s*[,،\-–]\s*\d{1,3})*\s*\]"      # [12]  [3, 4]
-    r"|\bet\s+al\b|و\s+همکاران|e\s+colaboradores|\bet\s+al\.",
+    rf"\((?![^()]*?\b(?:{_MONTHS})\b)[^()\d]*[^\W\d_][^()\d]*?(?:{_YEAR})[a-z]?\s*\)"
+    rf"|(?-i:\b[A-Z][\w'’-]+)\s*\(\s*(?:{_YEAR})[a-z]?\s*\)"
+    rf"|(?<![A-Za-z])[\u0600-\u06FF]+\s*\(\s*(?:{_YEAR})\s*\)"
+    rf"|{_ET_AL}"
+    rf"|(?:^|\b(?:in|by|em|por)\s+|در\s+){_NUMERIC_REF}"
+    rf"|(?-i:\b(?!We\b)[A-Z][\w'’-]+)\s*{_NUMERIC_REF}\s*(?:{_REPORTING_VERBS})\b"
+    rf"|{_NUMERIC_REF}\s*(?:{_REPORTING_VERBS})\b",
     re.IGNORECASE,
 )
 _CURRENT_STUDY = tuple(
@@ -1117,14 +1137,97 @@ def content_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _number_values(text: str) -> set[int]:
-    values: set[int] = set()
-    for token in tokenize(strip_citations(text)):
-        if token.isdigit():
-            values.add(int(token))
+_NUMBER_OR_WORD = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+")
+
+
+def _ordered_tokens(text: str) -> list[str]:
+    """Words and numbers in reading order; a decimal such as 2.5 stays one token."""
+    normal = normalize_for_matching(text).replace("\u066b", ".")
+    out: list[str] = []
+    for token in _NUMBER_OR_WORD.findall(normal):
+        if token[0].isdigit():
+            whole, _, fraction = token.partition(".")
+            fraction = fraction.rstrip("0")
+            token = str(int(whole)) + (f".{fraction}" if fraction else "")
         elif token in _COUNT_WORDS:
-            values.add(_COUNT_WORDS[token])
-    return values
+            token = str(_COUNT_WORDS[token])
+        out.append(token)
+    return out
+
+
+def _number_values(text: str) -> set[str]:
+    return {t for t in _ordered_tokens(strip_citations(text)) if t[0].isdigit()}
+
+
+_NEGATIONS = _norm_words(
+    "not no never without cannot neither nor "
+    "não nunca sem nem nenhum nenhuma jamais "
+    "نه نیست نیستند نمی نشد نشده نبود نبودند بدون ندارد ندارند نداشت نداشتند هیچ"
+)
+
+# Pairs of opposite directions, as word prefixes. Deliberately a short closed list.
+_OPPOSITES = [
+    (tuple(normalize_for_matching(x) for x in a.split()), tuple(normalize_for_matching(x) for x in b.split()))
+    for a, b in (
+        ("increas rise rose risen grew grow", "decreas reduc declin drop fell fall"),
+        ("higher greater more", "lower smaller less fewer"),
+        ("improv", "worsen deteriorat"),
+        ("positive", "negative"),
+        ("aument cresc", "diminu reduz redu decresc"),
+        ("maior mais", "menor menos"),
+        ("melhor", "pior"),
+        ("positiv", "negativ"),
+        ("افزایش", "کاهش"),
+        ("بیشتر", "کمتر"),
+        ("بهبود", "بدتر"),
+        ("مثبت", "منفی"),
+    )
+]
+
+
+def _closest_line(sentence: str, evidence: str) -> str:
+    """The evidence sentence that shares the most words with ``sentence``."""
+    wanted = set(content_tokens(sentence))
+    lines = [t for _, t in split_sentences_with_offsets(evidence)]
+    if not lines:
+        return evidence
+    return max(lines, key=lambda line: len(wanted & set(content_tokens(line))))
+
+
+def _contradiction(sentence: str, evidence: str) -> Optional[str]:
+    """A reason when the sentence reuses its evidence's words but changes the meaning.
+
+    Catches a dropped negation, a reversed direction word and numbers attached to
+    the wrong items. These are lexical heuristics, not entailment checking.
+    """
+    clean = _ITEM_RE.sub("", strip_citations(sentence), count=1)
+    line = _closest_line(clean, evidence)
+    expand = lambda t: re.sub(r"n['’]t\b", " not", t, flags=re.IGNORECASE)
+    said, source = _ordered_tokens(expand(clean)), _ordered_tokens(expand(line))
+    said_set, source_set = set(said), set(source)
+
+    shared = set(content_tokens(clean)) & set(content_tokens(line))
+    if len(shared) >= 3 and source_set & _NEGATIONS and not said_set & _NEGATIONS:
+        return f"negation in the evidence is missing: {sorted(source_set & _NEGATIONS)}"
+
+    def has(tokens: set[str], stems: tuple[str, ...]) -> bool:
+        return any(t.startswith(stem) for t in tokens for stem in stems)
+
+    for left, right in _OPPOSITES:
+        for one, other in ((left, right), (right, left)):
+            if (has(said_set, one) and not has(source_set, one)
+                    and has(source_set, other) and not has(said_set, other)):
+                return "direction is reversed relative to the evidence"
+
+    numbers = {t for t in said if t[0].isdigit()} & source_set
+    if len(numbers) >= 2:
+        def once(tokens: list[str]) -> set[str]:
+            return {t for t in tokens if tokens.count(t) == 1
+                    and (t[0].isdigit() or (len(t) >= 3 and t not in FUNCTION_WORDS))}
+        anchors = once(said) & once(source)
+        if [t for t in said if t in anchors] != [t for t in source if t in anchors]:
+            return "numbers appear in a different order or with different items than in the evidence"
+    return None
 
 
 def _is_supported(token: str, vocabulary: set[str]) -> bool:
@@ -1167,6 +1270,10 @@ def _support_issue(sentence: str, evidence: str) -> Optional[tuple[str, str, flo
     new_cues = sorted(t for t in sentence_tokens if t in CUE_WORDS and t not in vocabulary)
     if new_cues:
         return "hard", f"negation or causal wording not in the evidence: {new_cues}", 0.0
+
+    contradiction = _contradiction(sentence, evidence)
+    if contradiction:
+        return "hard", contradiction, 0.0
 
     if script_ratio(sentence) >= 0.5:      # Latin terms inside Persian text are names of tools or methods
         new_terms = sorted(
@@ -1236,7 +1343,7 @@ def validate_answer(
             problems.append(Problem("malformed_citation", match.group(0)))
 
     evidence_by_source = {
-        s: " ".join(u.text for u in units if u.source == s) for s in sources
+        s: "\n".join(u.text for u in units if u.source == s) for s in sources
     }
 
     sentences = split_cited_sentences(text)
@@ -1250,7 +1357,7 @@ def validate_answer(
             problems.append(Problem("bad_citation", f"{label} cites {invalid}"))
         valid = [c for c in sentence.cites if c in sources]
         if valid:
-            cited_text = " ".join(evidence_by_source[c] for c in valid)
+            cited_text = "\n".join(evidence_by_source[c] for c in valid)
             issue = _support_issue(sentence.text, cited_text)
             record = {"sentence": sentence.text, "cites": list(sentence.cites),
                       "lexical": issue[1] if issue else None, "similarity": None}
@@ -1330,7 +1437,7 @@ _MIN_REPAIR_WORDS = 3
 
 
 def _source_supports(sentence: str, source_units: Sequence["EvidenceUnit"], embed) -> bool:
-    evidence = " ".join(u.text for u in source_units)
+    evidence = "\n".join(u.text for u in source_units)
     issue = _support_issue(sentence, evidence)
     if issue is None:
         return True
